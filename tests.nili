@@ -1,0 +1,79 @@
+import sqlite;
+
+func memory() -> sqlite.Db {
+    db = sqlite.open(":memory:").unwrap();
+    db.script("create table t (id integer primary key, a text, b real, c blob); create index i on t (a)").unwrap();
+    return db;
+}
+
+func error(r: Result[int, String]) -> String {
+    return match r {
+        Ok(n) => f"ok {n}",
+        Err(e) => e,
+    };
+}
+
+func test_values_come_back() {
+    db = memory();
+    insert = "insert into t (a, b, c) values (?, ?, ?)";
+    n = db.run(insert, &Vec.from([sqlite.text_of("ğ '; drop table t"), sqlite.real_of(1.5), sqlite.blob_of(Vec.from([0, 255]))])).unwrap();
+    assert(n == 1);
+    assert(db.last_id() == 1);
+    db.run(insert, &Vec.from([sqlite.text_of(""), sqlite.int_of(2), sqlite.blob_of(Vec.new())])).unwrap();
+    db.run(insert, &Vec.from([sqlite.text_of("a\0b"), sqlite.Value.Null, sqlite.Value.Null])).unwrap();
+    rows = db.query("select * from t order by id", &Vec.new()).unwrap();
+    assert(len(rows) == 3);
+    assert(rows[0].int_at("id") == Some(1));
+    assert(rows[0].text_at("a").unwrap() == "ğ '; drop table t");
+    assert(rows[0].real_at("b") == Some(1.5));
+    assert(rows[0].blob_at("c").unwrap() == Vec.from([0, 255]));
+    assert(rows[1].text_at("a").unwrap() == "");
+    assert(len(rows[1].blob_at("c").unwrap()) == 0);
+    assert(rows[2].text_at("a").unwrap() == "a\0b");
+    assert(rows[2].real_at("b").is_none() && rows[2].blob_at("c").is_none());
+    assert(rows[0].int_at("a").is_none() && rows[0].int_at("nope").is_none());
+}
+
+func test_smallest_and_biggest() {
+    db = memory();
+    low = -9223372036854775807 - 1;
+    rows = db.query("select ? as low, ? as high", &Vec.from([sqlite.int_of(low), sqlite.int_of(9223372036854775807)])).unwrap();
+    assert(rows[0].int_at("low") == Some(low));
+    assert(rows[0].int_at("high") == Some(9223372036854775807));
+}
+
+func test_a_statement_used_again() {
+    db = memory();
+    db.script("begin").unwrap();
+    mut add = db.prepare("insert into t (a) values (?)").unwrap();
+    for i in 0..1000 {
+        assert(add.run(&Vec.from([sqlite.text_of(to_string(i))])).unwrap() == 1);
+    }
+    db.script("commit").unwrap();
+    mut each = db.prepare("select a from t where id > ? order by id").unwrap();
+    each.start(&Vec.from([sqlite.int_of(998)])).unwrap();
+    assert(each.next().unwrap().unwrap().text_at("a").unwrap() == "998");
+    assert(each.next().unwrap().unwrap().text_at("a").unwrap() == "999");
+    assert(each.next().unwrap().is_none());
+    assert(len(each.query(&Vec.from([sqlite.int_of(0)])).unwrap()) == 1000);
+    assert(db.run("update t set a = 'x' where id <= 10", &Vec.new()).unwrap() == 10);
+    assert(db.run("create table u (x)", &Vec.new()).unwrap() == 0);
+}
+
+func test_errors() {
+    db = memory();
+    assert(error(db.run("selec 1", &Vec.new())) == "near \"selec\": syntax error");
+    assert(error(db.run("", &Vec.new())) == "there is no sql in this");
+    assert(error(db.run("select 1; select 2", &Vec.new())) == "more than one statement, use script for those");
+    assert(error(db.run("select 1; \n", &Vec.new())) == "ok 0");
+    assert(error(db.run("select ?", &Vec.new())) == "the sql has 1 places for a value, 0 were given");
+    db.run("insert into t (id) values (1)", &Vec.new()).unwrap();
+    assert(error(db.run("insert into t (id) values (1)", &Vec.new())) == "UNIQUE constraint failed: t.id");
+    assert(sqlite.open("/no/such/place/x.db").is_err());
+}
+
+// the statement is fine after the database it came from is gone
+func test_a_statement_outlives_its_db() {
+    mut s = memory().prepare("select 7 as n").unwrap();
+    assert(s.query(&Vec.new()).unwrap()[0].int_at("n") == Some(7));
+}

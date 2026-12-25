@@ -1,0 +1,332 @@
+// SQLite for Nili. open a file, run sql with ? for the values, read rows by the name of their column
+import std.text;
+
+extern func sqlite3_open_v2(path: str, db: **u8, flags: i32, vfs: *u8) -> i32;
+extern func sqlite3_close_v2(db: *u8) -> i32;
+extern func sqlite3_errmsg(db: *u8) -> *u8;
+extern func sqlite3_errstr(code: i32) -> *u8;
+extern func sqlite3_exec(db: *u8, sql: str, each: *u8, given: *u8, error: *u8) -> i32;
+extern func sqlite3_busy_timeout(db: *u8, ms: i32) -> i32;
+extern func sqlite3_total_changes(db: *u8) -> i32;
+extern func sqlite3_last_insert_rowid(db: *u8) -> i64;
+extern func sqlite3_prepare_v2(db: *u8, sql: *u8, count: i32, statement: **u8, tail: **u8) -> i32;
+extern func sqlite3_finalize(statement: *u8) -> i32;
+extern func sqlite3_reset(statement: *u8) -> i32;
+extern func sqlite3_clear_bindings(statement: *u8) -> i32;
+extern func sqlite3_step(statement: *u8) -> i32;
+extern func sqlite3_db_handle(statement: *u8) -> *u8;
+extern func sqlite3_bind_parameter_count(statement: *u8) -> i32;
+extern func sqlite3_bind_null(statement: *u8, at: i32) -> i32;
+extern func sqlite3_bind_int64(statement: *u8, at: i32, value: i64) -> i32;
+extern func sqlite3_bind_double(statement: *u8, at: i32, value: float) -> i32;
+extern func sqlite3_bind_text(statement: *u8, at: i32, value: *u8, count: i32, free: int) -> i32;
+extern func sqlite3_bind_blob(statement: *u8, at: i32, value: *u8, count: i32, free: int) -> i32;
+extern func sqlite3_column_count(statement: *u8) -> i32;
+extern func sqlite3_column_name(statement: *u8, at: i32) -> *u8;
+extern func sqlite3_column_type(statement: *u8, at: i32) -> i32;
+extern func sqlite3_column_int64(statement: *u8, at: i32) -> i64;
+extern func sqlite3_column_double(statement: *u8, at: i32) -> float;
+extern func sqlite3_column_text(statement: *u8, at: i32) -> *u8;
+extern func sqlite3_column_blob(statement: *u8, at: i32) -> *u8;
+extern func sqlite3_column_bytes(statement: *u8, at: i32) -> i32;
+
+ROW = 100;
+DONE = 101;
+READ_WRITE = 2;
+CREATE = 4;
+// sqlite makes its own copy of a text or blob
+COPY = -1;
+BIGGEST = 2147483647;
+
+pub enum Value {
+    Null,
+    Int(int),
+    Real(float),
+    Text(String),
+    Blob(Vec[u8]),
+}
+
+// a value for a ? from what is at hand
+pub func int_of(n: int) -> Value { return Value.Int(n); }
+pub func real_of(n: float) -> Value { return Value.Real(n); }
+pub func text_of(s: str) -> Value { return Value.Text(String.from(s)); }
+pub func blob_of(bytes: Vec[u8]) -> Value { return Value.Blob(bytes); }
+
+// one row, its values by the name of their column. each *_at is None for a NULL, another type or an unknown name
+pub struct Row {
+    names: Vec[String],
+    values: Vec[Value],
+}
+
+impl Row {
+    func place(&self, name: str) -> int {
+        for i in 0..len(self.names) {
+            if self.names[i] == name {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    func int_at(&self, name: str) -> Option[int] {
+        i = self.place(name);
+        if i >= 0 {
+            if let Value.Int(n) = &self.values[i] {
+                return Some(n);
+            }
+        }
+        return None;
+    }
+
+    // a whole number counts too
+    func real_at(&self, name: str) -> Option[float] {
+        i = self.place(name);
+        if i >= 0 {
+            match &self.values[i] {
+                Value.Real(n) => { return Some(n); }
+                Value.Int(n) => { return Some(float(n)); }
+                _ => {}
+            }
+        }
+        return None;
+    }
+
+    func text_at(&self, name: str) -> Option[String] {
+        i = self.place(name);
+        if i >= 0 {
+            if let Value.Text(s) = &self.values[i] {
+                return Some(s.clone());
+            }
+        }
+        return None;
+    }
+
+    func blob_at(&self, name: str) -> Option[Vec[u8]] {
+        i = self.place(name);
+        if i >= 0 {
+            if let Value.Blob(b) = &self.values[i] {
+                return Some(b.clone());
+            }
+        }
+        return None;
+    }
+}
+
+ikwid func message(db: *u8) -> String {
+    return from_c(sqlite3_errmsg(db));
+}
+
+// an open database, closed when the value goes away
+pub struct Db {
+    private handle: *u8,
+}
+
+impl Drop for Db {
+    func drop(mut self) {
+        // statements that are still around keep it open until they go too
+        ikwid { sqlite3_close_v2(self.handle); }
+    }
+}
+
+// the database in the file at path, made when there is none. ":memory:" is one that is gone at the end
+pub func open(path: str) -> Result[Db, String] {
+    ikwid {
+        mut handle: *u8 = ptr_from(0);
+        code = sqlite3_open_v2(path, ptr_to(handle), i32(READ_WRITE | CREATE), ptr_from(0));
+        if is_null(handle) {
+            return Err(from_c(sqlite3_errstr(code)));
+        }
+        db = Db { handle: handle };
+        if code != 0 {
+            return Err(f"{path}: {message(handle)}");
+        }
+        // another program may be writing, wait for it a while
+        sqlite3_busy_timeout(handle, 5000);
+        return Ok(db);
+    }
+}
+
+impl Db {
+    // sql without values, as many statements as you like
+    func script(&self, sql: str) -> Result[bool, String] {
+        ikwid {
+            if sqlite3_exec(self.handle, sql, ptr_from(0), ptr_from(0), ptr_from(0)) != 0 {
+                return Err(message(self.handle));
+            }
+        }
+        return Ok(true);
+    }
+
+    // one statement with a value for each ?, gives how many rows it changed
+    func run(&self, sql: str, values: &Vec[Value]) -> Result[int, String] {
+        mut s = self.prepare(sql)?;
+        return s.run(values);
+    }
+
+    // the rows a select finds, all at once
+    func query(&self, sql: str, values: &Vec[Value]) -> Result[Vec[Row], String] {
+        mut s = self.prepare(sql)?;
+        return s.query(values);
+    }
+
+    // a statement to use many times
+    func prepare(&self, sql: str) -> Result[Statement, String] {
+        ikwid {
+            mut handle: *u8 = ptr_from(0);
+            mut rest: *u8 = ptr_from(0);
+            mut bytes = sql.bytes();
+            bytes.push(0);
+            if sqlite3_prepare_v2(self.handle, bytes.as_ptr(), -1, ptr_to(handle), ptr_to(rest)) != 0 {
+                return Err(message(self.handle));
+            }
+            if is_null(handle) {
+                return Err(String.from("there is no sql in this"));
+            }
+            mut s = Statement { handle: handle, names: Vec.new() };
+            // sqlite would leave out a second statement without a word
+            if len(from_c(rest).trim()) > 0 {
+                return Err(String.from("more than one statement, use script for those"));
+            }
+            for i in 0..int(sqlite3_column_count(handle)) {
+                s.names.push(from_c(sqlite3_column_name(handle, i32(i))));
+            }
+            return Ok(s);
+        }
+    }
+
+    // the id the last insert gave
+    func last_id(&self) -> int {
+        ikwid { return sqlite3_last_insert_rowid(self.handle); }
+    }
+}
+
+pub struct Statement {
+    private handle: *u8,
+    private names: Vec[String],
+}
+
+impl Drop for Statement {
+    func drop(mut self) {
+        ikwid { sqlite3_finalize(self.handle); }
+    }
+}
+
+impl Statement {
+    // puts the values in and goes to the start, next gives the rows from there
+    func start(mut self, values: &Vec[Value]) -> Result[bool, String] {
+        ikwid {
+            sqlite3_reset(self.handle);
+            sqlite3_clear_bindings(self.handle);
+            wanted = int(sqlite3_bind_parameter_count(self.handle));
+            if wanted != len(values) {
+                return Err(f"the sql has {wanted} places for a value, {len(values)} were given");
+            }
+            for i in 0..len(values) {
+                at = i32(i + 1);
+                mut code: i32 = 0;
+                match &values[i] {
+                    Value.Null => { code = sqlite3_bind_null(self.handle, at); }
+                    Value.Int(n) => { code = sqlite3_bind_int64(self.handle, at, n); }
+                    Value.Real(n) => { code = sqlite3_bind_double(self.handle, at, n); }
+                    Value.Text(s) => {
+                        if len(s) > BIGGEST {
+                            return Err(String.from("a text over 2 GB does not fit"));
+                        }
+                        // the address of nothing may be null, sqlite would take that for a NULL
+                        if len(s) == 0 {
+                            code = sqlite3_bind_text(self.handle, at, "\0".as_ptr(), 0, COPY);
+                        } else {
+                            code = sqlite3_bind_text(self.handle, at, s.as_ptr(), i32(len(s)), COPY);
+                        }
+                    }
+                    Value.Blob(b) => {
+                        if len(b) > BIGGEST {
+                            return Err(String.from("a blob over 2 GB does not fit"));
+                        }
+                        if len(b) == 0 {
+                            code = sqlite3_bind_blob(self.handle, at, "\0".as_ptr(), 0, COPY);
+                        } else {
+                            code = sqlite3_bind_blob(self.handle, at, b.as_ptr(), i32(len(b)), COPY);
+                        }
+                    }
+                }
+                if code != 0 {
+                    return Err(message(sqlite3_db_handle(self.handle)));
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    // the next row, None after the last one
+    func next(mut self) -> Result[Option[Row], String] {
+        ikwid {
+            code = int(sqlite3_step(self.handle));
+            if code == DONE {
+                // lets go of the lock on the file
+                sqlite3_reset(self.handle);
+                return Ok(None);
+            }
+            if code != ROW {
+                why = message(sqlite3_db_handle(self.handle));
+                sqlite3_reset(self.handle);
+                return Err(why);
+            }
+            mut row = Row { names: self.names.clone(), values: Vec.new() };
+            for i in 0..len(self.names) {
+                row.values.push(column(self.handle, i32(i))?);
+            }
+            return Ok(Some(row));
+        }
+    }
+
+    func run(mut self, values: &Vec[Value]) -> Result[int, String] {
+        self.start(values)?;
+        ikwid {
+            db = sqlite3_db_handle(self.handle);
+            before = sqlite3_total_changes(db);
+            while self.next()?.is_some() {}
+            return Ok(int(sqlite3_total_changes(db) - before));
+        }
+    }
+
+    func query(mut self, values: &Vec[Value]) -> Result[Vec[Row], String] {
+        self.start(values)?;
+        mut rows: Vec[Row] = Vec.new();
+        while true {
+            match self.next()? {
+                Some(row) => { rows.push(row); }
+                None => { break; }
+            }
+        }
+        return Ok(rows);
+    }
+}
+
+ikwid func bytes_at(p: *u8, count: int) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    out.reserve(count);
+    for i in 0..count {
+        out.push(p.offset(i).read());
+    }
+    return out;
+}
+
+ikwid func column(statement: *u8, at: i32) -> Result[Value, String] {
+    kind = int(sqlite3_column_type(statement, at));
+    if kind == 1 {
+        return Ok(Value.Int(sqlite3_column_int64(statement, at)));
+    }
+    if kind == 2 {
+        return Ok(Value.Real(sqlite3_column_double(statement, at)));
+    }
+    if kind == 3 {
+        p = sqlite3_column_text(statement, at);
+        return Ok(Value.Text(text.from_bytes(&bytes_at(p, int(sqlite3_column_bytes(statement, at))))?));
+    }
+    if kind == 4 {
+        p = sqlite3_column_blob(statement, at);
+        return Ok(Value.Blob(bytes_at(p, int(sqlite3_column_bytes(statement, at)))));
+    }
+    return Ok(Value.Null);
+}
