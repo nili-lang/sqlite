@@ -6,7 +6,7 @@ SQLite for [Nili](https://www.nili-lang.org).
 nili add sqlite
 ```
 
-It uses the SQLite of your system, so say that in your `nili.toml`:
+It uses the SQLite of your system, so say that in your `nili.toml`, above `[packages]`:
 
 ```toml
 link = ["-lsqlite3"]
